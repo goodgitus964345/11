@@ -1,1 +1,1027 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+export DEBIAN_FRONTEND=noninteractive
 
+HY2_PORT=443
+HY2_SNI="www.microsoft.com"
+MASQUERADE_URL="https://www.microsoft.com"
+HY_DIR="/etc/hysteria"
+HY_CERT="${HY_DIR}/server.crt"
+HY_KEY="${HY_DIR}/server.key"
+HY_CONFIG="${HY_DIR}/config.yaml"
+HY_UNIT="hysteria-server.service"
+WEB_TTL=120
+
+CLIENT_NAMES=(client1 client2 client3 client4)
+declare -a CLIENT_PASSES=()
+OBFS_PASS=""
+WEB_TOKEN=""
+SERVER_IP=""
+PIN_SHA256=""
+PIN_PUBKEY_BASE64=""
+
+SELF_PATH="$0"
+WORK_DIR=""
+WEB_DIR=""
+WEB_ROOT=""
+WEB_PID=""
+WEB_PORT=""
+UFW_WEB_RULE=0
+
+if [[ -t 1 ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[1;33m'
+    CYAN=$'\033[0;36m'
+    NC=$'\033[0m'
+else
+    RED=""; GREEN=""; YELLOW=""; CYAN=""; NC=""
+fi
+
+info()  { printf '%s[INFO]%s %s\n' "$CYAN" "$NC" "$*"; }
+ok()    { printf '%s[OK]%s %s\n' "$GREEN" "$NC" "$*"; }
+warn()  { printf '%s[WARN]%s %s\n' "$YELLOW" "$NC" "$*"; }
+error() { printf '%s[ERROR]%s %s\n' "$RED" "$NC" "$*" >&2; exit 1; }
+
+cleanup_web() {
+    local _restore_e=0
+    [[ $- == *e* ]] && _restore_e=1
+    set +e
+    if [[ -n "${WEB_PID:-}" ]]; then
+        if kill -0 "$WEB_PID" 2>/dev/null; then
+            kill "$WEB_PID" 2>/dev/null || true
+            local _i
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$WEB_PID" 2>/dev/null || break
+                sleep 0.2
+            done
+            kill -9 "$WEB_PID" 2>/dev/null || true
+        fi
+        wait "$WEB_PID" 2>/dev/null || true
+        WEB_PID=""
+    fi
+    if [[ "${UFW_WEB_RULE:-0}" == "1" && -n "${WEB_PORT:-}" ]]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${WEB_PORT}/tcp" >/dev/null 2>&1 || true
+        fi
+        UFW_WEB_RULE=0
+    fi
+    if [[ -n "${WEB_DIR:-}" && -d "$WEB_DIR" ]]; then
+        rm -rf -- "$WEB_DIR" 2>/dev/null || true
+    fi
+    WEB_DIR=""
+    WEB_ROOT=""
+    if [[ "$_restore_e" == "1" ]]; then
+        set -e
+    fi
+    return 0
+}
+
+on_exit() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    cleanup_web
+    if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
+        rm -rf -- "$WORK_DIR" 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+
+rand_hex() {
+    local out
+    out=$(openssl rand -hex "$1" 2>/dev/null) || return 1
+    [[ "$out" =~ ^[0-9a-f]+$ ]] || return 1
+    printf '%s' "$out"
+}
+
+valid_ipv4() {
+    local ip="$1" octet
+    local -a octets=()
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        ((10#$octet <= 255)) || return 1
+    done
+    [[ "${octets[0]}" != "0" && "${octets[0]}" != "127" ]] || return 1
+    return 0
+}
+
+tcp_busy() {
+    ss -H -lnt 2>/dev/null | awk -v port="$1" '
+        { tail = substr($4, length($4) - length(port)) }
+        tail == ":" port { found = 1 }
+        END { exit !found }
+    '
+}
+
+udp_busy() {
+    ss -H -lun 2>/dev/null | awk -v port="$1" '
+        { tail = substr($4, length($4) - length(port)) }
+        tail == ":" port { found = 1 }
+        END { exit !found }
+    '
+}
+
+hy2_listening() {
+    ss -H -lunp 2>/dev/null | awk -v p="0.0.0.0:${HY2_PORT}" '$4==p && index($0,"hysteria")>0 {found=1} END{exit !found}'
+}
+
+install_packages() {
+    info "Установка пакетов..."
+    apt-get update -qq </dev/null || error "apt-get update завершился с ошибкой"
+    apt-get install -y -qq --no-install-recommends \
+        ca-certificates curl openssl ufw python3 iproute2 procps unattended-upgrades \
+        </dev/null >/dev/null || error "Не удалось установить необходимые пакеты"
+
+    local cmd
+    for cmd in curl openssl ufw python3 ss systemctl sysctl; do
+        command -v "$cmd" >/dev/null 2>&1 || error "После установки не найдена команда: $cmd"
+    done
+    ok "Пакеты установлены"
+}
+
+detect_ipv4() {
+    local url ip
+    for url in \
+        "https://api.ipify.org" \
+        "https://ifconfig.me/ip" \
+        "https://icanhazip.com" \
+        "https://ipv4.icanhazip.com"; do
+        ip=$(curl -4 -fsS --max-time 8 --noproxy '*' "$url" 2>/dev/null | tr -d '[:space:]' || true)
+        if valid_ipv4 "${ip:-}"; then
+            SERVER_IP="$ip"
+            ok "IPv4 сервера: ${SERVER_IP}"
+            return 0
+        fi
+    done
+    error "Не удалось определить публичный IPv4 (проверь сеть VPS)"
+}
+
+configure_unattended() {
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+    chmod 644 /etc/apt/apt.conf.d/20auto-upgrades
+    systemctl enable --now unattended-upgrades.service >/dev/null 2>&1 || true
+}
+
+configure_sysctl() {
+    info "Применение сетевых и kernel-параметров..."
+    local f="/etc/sysctl.d/99-hy2-hardening.conf"
+    cat > "$f" <<'EOF'
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_echo_ignore_all = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.ip_forward = 0
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+kernel.yama.ptrace_scope = 1
+kernel.unprivileged_bpf_disabled = 1
+kernel.unprivileged_userns_clone = 0
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 1
+fs.protected_regular = 2
+fs.suid_dumpable = 0
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+    chmod 644 "$f"
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe tcp_bbr >/dev/null 2>&1 || true
+    fi
+    sysctl -e -p "$f" >/dev/null 2>&1 || true
+    sysctl -q -w net.ipv4.icmp_echo_ignore_all=1 >/dev/null 2>&1 || true
+    if [[ "$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || true)" != "1" ]]; then
+        error "Не удалось включить игнорирование ICMP echo (net.ipv4.icmp_echo_ignore_all)"
+    fi
+    ok "Параметры применены"
+}
+
+generate_secrets() {
+    info "Генерация паролей..."
+    OBFS_PASS=$(rand_hex 24) || error "Не удалось сгенерировать пароль обфускации"
+    WEB_TOKEN=$(rand_hex 24) || error "Не удалось сгенерировать токен веб-сервера"
+    local i
+    for i in "${!CLIENT_NAMES[@]}"; do
+        CLIENT_PASSES[i]=$(rand_hex 24) || error "Не удалось сгенерировать пароль клиента ${CLIENT_NAMES[$i]}"
+    done
+    [[ "${#CLIENT_PASSES[@]}" -eq "${#CLIENT_NAMES[@]}" ]] || error "Ошибка генерации паролей клиентов"
+}
+
+prepare_port() {
+    systemctl stop "$HY_UNIT" >/dev/null 2>&1 || true
+    if udp_busy "$HY2_PORT"; then
+        error "UDP-порт ${HY2_PORT} уже занят другим процессом"
+    fi
+}
+
+install_hysteria() {
+    info "Установка Hysteria2..."
+    local installer="${WORK_DIR}/get-hy2.sh"
+    local log="${WORK_DIR}/hy2-install.log"
+
+    curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$installer" https://get.hy2.sh/ \
+        || error "Не удалось скачать официальный установщик Hysteria2"
+    [[ -s "$installer" ]] || error "Скачанный установщик Hysteria2 пуст"
+
+    if ! bash "$installer" >"$log" 2>&1; then
+        tail -n 30 "$log" >&2 2>/dev/null || true
+        error "Официальный установщик Hysteria2 завершился с ошибкой"
+    fi
+
+    [[ -x /usr/local/bin/hysteria ]] || { tail -n 30 "$log" >&2 2>/dev/null || true; error "Бинарник hysteria не найден"; }
+    /usr/local/bin/hysteria version >/dev/null 2>&1 || error "Бинарник hysteria не запускается"
+    id hysteria >/dev/null 2>&1 || error "Пользователь hysteria не создан"
+    systemctl cat "$HY_UNIT" >/dev/null 2>&1 || error "Systemd-юнит ${HY_UNIT} не найден"
+    ok "Hysteria2 установлен"
+}
+
+generate_certificate() {
+    info "Генерация сертификата и SHA-256 отпечатков..."
+    install -d -m 700 "$HY_DIR"
+    rm -f -- "$HY_CERT" "$HY_KEY"
+
+    if ! openssl req -x509 -nodes -newkey rsa:2048 -sha256 -days 3650 \
+        -keyout "$HY_KEY" -out "$HY_CERT" \
+        -subj "/CN=${HY2_SNI}" \
+        -addext "subjectAltName=DNS:${HY2_SNI}" \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+        -addext "extendedKeyUsage=serverAuth" \
+        >/dev/null 2>&1; then
+        error "Не удалось создать сертификат"
+    fi
+    [[ -s "$HY_CERT" && -s "$HY_KEY" ]] || error "Файлы сертификата/ключа не созданы"
+    openssl x509 -checkend 86400 -noout -in "$HY_CERT" >/dev/null 2>&1 || error "Сертификат некорректен"
+
+    chown hysteria:hysteria "$HY_DIR" "$HY_CERT" "$HY_KEY"
+    chmod 700 "$HY_DIR"
+    chmod 600 "$HY_CERT" "$HY_KEY"
+
+    PIN_SHA256=$(openssl x509 -in "$HY_CERT" -noout -fingerprint -sha256 2>/dev/null \
+        | sed 's/^.*=//' | tr -d ':\r\n' | tr 'A-F' 'a-f' || true)
+    [[ "$PIN_SHA256" =~ ^[0-9a-f]{64}$ ]] || error "Не удалось вычислить SHA-256 отпечаток сертификата"
+
+    PIN_PUBKEY_BASE64=$(openssl x509 -in "$HY_CERT" -pubkey -noout 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null \
+        | openssl dgst -sha256 -binary | base64 -w0 || true)
+    [[ "$PIN_PUBKEY_BASE64" =~ ^[A-Za-z0-9+/]{43}=$ ]] \
+        || error "Не удалось вычислить SHA-256 отпечаток публичного ключа"
+    ok "Сертификат создан"
+}
+
+write_server_config() {
+    info "Запись конфигурации Hysteria2..."
+    install -m 600 /dev/null "$HY_CONFIG"
+    cat > "$HY_CONFIG" <<EOF
+listen: 0.0.0.0:${HY2_PORT}
+tls:
+  cert: ${HY_CERT}
+  key: ${HY_KEY}
+  sniGuard: strict
+auth:
+  type: userpass
+  userpass:
+    ${CLIENT_NAMES[0]}: "${CLIENT_PASSES[0]}"
+    ${CLIENT_NAMES[1]}: "${CLIENT_PASSES[1]}"
+    ${CLIENT_NAMES[2]}: "${CLIENT_PASSES[2]}"
+    ${CLIENT_NAMES[3]}: "${CLIENT_PASSES[3]}"
+obfs:
+  type: salamander
+  salamander:
+    password: "${OBFS_PASS}"
+masquerade:
+  type: proxy
+  proxy:
+    url: ${MASQUERADE_URL}
+    rewriteHost: true
+speedTest: false
+ignoreClientBandwidth: false
+bandwidth:
+  up: 300 mbps
+  down: 1000 mbps
+quic:
+  disableStatelessReset: true
+EOF
+    chown hysteria:hysteria "$HY_CONFIG"
+    chmod 600 "$HY_CONFIG"
+    ok "Конфигурация записана"
+}
+
+start_hysteria() {
+    info "Настройка и запуск сервиса Hysteria2..."
+    local dropin_dir="/etc/systemd/system/${HY_UNIT}.d"
+    install -d -m 755 "$dropin_dir"
+    cat > "${dropin_dir}/10-hy2.conf" <<'EOF'
+[Service]
+Environment=HYSTERIA_LOG_LEVEL=error
+Environment=HYSTERIA_DISABLE_UPDATE_CHECK=1
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+EOF
+    chmod 644 "${dropin_dir}/10-hy2.conf"
+
+    systemctl daemon-reload
+    systemctl enable "$HY_UNIT" >/dev/null 2>&1 || error "Не удалось включить автозапуск ${HY_UNIT}"
+    if ! systemctl restart "$HY_UNIT"; then
+        journalctl -u "$HY_UNIT" -n 60 --no-pager >&2 2>/dev/null || true
+        error "Не удалось запустить ${HY_UNIT}"
+    fi
+
+    local i
+    for i in {1..30}; do
+        if systemctl is-active --quiet "$HY_UNIT" && hy2_listening; then
+            ok "Hysteria2 запущен и слушает ${HY2_PORT}/udp"
+            return 0
+        fi
+        sleep 0.5
+    done
+
+    journalctl -u "$HY_UNIT" -n 60 --no-pager >&2 2>/dev/null || true
+    systemctl is-active --quiet "$HY_UNIT" || error "Сервис ${HY_UNIT} не активен"
+    hy2_listening || error "Hysteria2 не слушает 0.0.0.0:${HY2_PORT}/udp"
+}
+
+configure_firewall() {
+    info "Настройка UFW..."
+    ufw --force reset >/dev/null 2>&1 || true
+    if [[ -f /etc/ufw/before.rules ]]; then
+        sed -i -E 's/^([[:space:]]*-A[[:space:]]+ufw-before-input[[:space:]]+-p[[:space:]]+icmp[[:space:]]+--icmp-type[[:space:]]+echo-request[[:space:]]+-j[[:space:]]+)ACCEPT[[:space:]]*$/\1DROP/' /etc/ufw/before.rules
+        grep -qE '^[[:space:]]*-A[[:space:]]+ufw-before-input[[:space:]]+-p[[:space:]]+icmp[[:space:]]+--icmp-type[[:space:]]+echo-request[[:space:]]+-j[[:space:]]+DROP' /etc/ufw/before.rules \
+            || error "UFW: не удалось запретить ICMP echo в before.rules"
+    fi
+    if [[ -f /etc/ufw/before6.rules ]]; then
+        sed -i -E 's/^([[:space:]]*-A[[:space:]]+ufw6-before-input[[:space:]]+-p[[:space:]]+icmpv6[[:space:]]+--icmpv6-type[[:space:]]+echo-request[[:space:]]+-j[[:space:]]+)ACCEPT[[:space:]]*$/\1DROP/' /etc/ufw/before6.rules
+        grep -qE '^[[:space:]]*-A[[:space:]]+ufw6-before-input[[:space:]]+-p[[:space:]]+icmpv6[[:space:]]+--icmpv6-type[[:space:]]+echo-request[[:space:]]+-j[[:space:]]+DROP' /etc/ufw/before6.rules \
+            || error "UFW: не удалось запретить ICMPv6 echo в before6.rules"
+    fi
+    ufw default deny incoming >/dev/null 2>&1 || error "UFW: не удалось задать deny incoming"
+    ufw default allow outgoing >/dev/null 2>&1 || error "UFW: не удалось задать allow outgoing"
+    ufw default deny routed >/dev/null 2>&1 || error "UFW: не удалось задать deny routed"
+    ufw logging off >/dev/null 2>&1 || true
+    ufw allow "${HY2_PORT}/udp" >/dev/null 2>&1 || error "UFW: не удалось разрешить ${HY2_PORT}/udp"
+    ufw --force enable >/dev/null 2>&1 || error "UFW: не удалось включить firewall"
+
+    local status
+    status=$(ufw status 2>/dev/null || true)
+    grep -q '^Status: active' <<< "$status" || error "UFW не активен"
+    grep -qE "^${HY2_PORT}/udp[[:space:]]+ALLOW" <<< "$status" \
+        || error "UFW: правило ${HY2_PORT}/udp не найдено"
+    ok "UFW активен: входящие запрещены, разрешён только ${HY2_PORT}/udp"
+}
+
+seal_ssh() {
+    info "Отключение SSH..."
+    local unit i
+    for unit in ssh.socket sshd.socket ssh.service sshd.service; do
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    done
+    for unit in ssh.socket sshd.socket ssh.service sshd.service; do
+        systemctl mask "$unit" >/dev/null 2>&1 || true
+    done
+    for i in 1 2 3 4 5; do
+        tcp_busy 22 || break
+        systemctl stop ssh.service sshd.service >/dev/null 2>&1 || true
+        sleep 0.3
+    done
+    if tcp_busy 22; then
+        error "SSH всё ещё слушает TCP/22"
+    fi
+    rm -rf /root/.ssh /home/*/.ssh 2>/dev/null || true
+    ok "SSH остановлен, отключён и замаскирован (порт 22 не слушается)"
+}
+
+build_web_bundle() {
+    info "Подготовка файлов конфигураций..."
+    WEB_DIR=$(mktemp -d /run/hy2-web.XXXXXX 2>/dev/null || mktemp -d /tmp/hy2-web.XXXXXX) \
+        || error "Не удалось создать временный каталог для веб-сервера"
+    chmod 700 "$WEB_DIR"
+    WEB_ROOT="${WEB_DIR}/files"
+    install -d -m 700 "$WEB_ROOT"
+
+    cat > "${WEB_ROOT}/README.txt" <<'EOF'
+HYSTERIA2 — КОНФИГУРАЦИИ КЛИЕНТОВ
+==================================
+
+В архиве 4 независимых клиента: client1, client2, client3, client4.
+У каждого свой пароль; все подключаются к одному серверу (IP и порт указаны в файлах).
+
+Форматы файлов
+--------------
+clientN-uri.txt
+    Готовая URI-ссылка hysteria2://...
+    Импортируется в Hiddify, Shadowrocket, Karing, v2rayN, NekoRay и другие клиенты:
+    скопируй строку целиком в буфер обмена и импортируй из буфера (или открой файл).
+
+clientN-hysteria2.yaml
+    Конфиг официального клиента Hysteria2 (CLI).
+    Локальный SOCKS5: 127.0.0.1:1080.
+    Запуск: hysteria client -c clientN-hysteria2.yaml
+
+clientN-singbox.json
+    Полный конфиг sing-box: mixed (HTTP+SOCKS5) на 127.0.0.1:2080,
+    весь трафик идёт через Hysteria2.
+    Запуск: sing-box run -c clientN-singbox.json
+
+Безопасность
+------------
+Сертификат сервера самоподписанный, поэтому в конфигах включён пиннинг:
+в Hysteria2 и URI это insecure + pinSHA256 (SHA-256 сертификата),
+в sing-box это certificate_public_key_sha256 (SHA-256 публичного ключа).
+Не отключай пин: именно он защищает от подмены сервера.
+
+Ссылка на веб-страницу и временный веб-сервер работают 2 минуты.
+После этого порт закрывается, временные файлы, логи и скрипт установки
+удаляются. Сервер отвечает только клиентам с этими конфигами.
+EOF
+
+    local i name pass uri
+    for i in "${!CLIENT_NAMES[@]}"; do
+        name="${CLIENT_NAMES[$i]}"
+        pass="${CLIENT_PASSES[$i]}"
+        uri="hysteria2://${name}:${pass}@${SERVER_IP}:${HY2_PORT}/?insecure=1&sni=${HY2_SNI}&obfs=salamander&obfs-password=${OBFS_PASS}&pinSHA256=${PIN_SHA256}#${name}"
+        printf '%s\n' "$uri" > "${WEB_ROOT}/${name}-uri.txt"
+
+        cat > "${WEB_ROOT}/${name}-hysteria2.yaml" <<EOF
+server: "${SERVER_IP}:${HY2_PORT}"
+auth: "${name}:${pass}"
+tls:
+  sni: "${HY2_SNI}"
+  insecure: true
+  pinSHA256: "${PIN_SHA256}"
+obfs:
+  type: salamander
+  salamander:
+    password: "${OBFS_PASS}"
+bandwidth:
+  up: 100 mbps
+  down: 500 mbps
+socks5:
+  listen: 127.0.0.1:1080
+EOF
+
+        cat > "${WEB_ROOT}/${name}-singbox.json" <<EOF
+{
+  "log": {
+    "level": "warn"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 2080
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "proxy",
+      "server": "${SERVER_IP}",
+      "server_port": ${HY2_PORT},
+      "password": "${name}:${pass}",
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "obfs": {
+        "type": "salamander",
+        "password": "${OBFS_PASS}"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "${HY2_SNI}",
+        "certificate_public_key_sha256": [
+          "${PIN_PUBKEY_BASE64}"
+        ]
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "proxy"
+  }
+}
+EOF
+
+        [[ -s "${WEB_ROOT}/${name}-uri.txt" ]] || error "Не создан URI-файл для ${name}"
+        [[ -s "${WEB_ROOT}/${name}-hysteria2.yaml" ]] || error "Не создан YAML для ${name}"
+        [[ -s "${WEB_ROOT}/${name}-singbox.json" ]] || error "Не создан JSON для ${name}"
+        grep -q '^hysteria2://' "${WEB_ROOT}/${name}-uri.txt" || error "Некорректный URI для ${name}"
+        PYTHONUTF8=1 python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
+            "${WEB_ROOT}/${name}-singbox.json" || error "Некорректный JSON для ${name}"
+    done
+
+    PYTHONUTF8=1 python3 - "$WEB_ROOT" <<'PY' || error "Не удалось собрать или проверить all.zip"
+import sys
+import zipfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+items = sorted(p for p in root.iterdir() if p.is_file() and p.name != "all.zip")
+if len(items) != 13:
+    raise SystemExit(1)
+with zipfile.ZipFile(root / "all.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for item in items:
+        zf.write(item, item.name)
+with zipfile.ZipFile(root / "all.zip") as zf:
+    if zf.testzip() is not None or len(zf.infolist()) != len(items):
+        raise SystemExit(1)
+PY
+    [[ -s "${WEB_ROOT}/all.zip" ]] || error "Архив all.zip не создан"
+
+    cat > "${WEB_DIR}/server.py" <<'PYEOF'
+#!/usr/bin/env python3
+import html
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+LABELS = (
+    ("-uri.txt", "URI-ссылка: Hiddify, Shadowrocket, Karing, v2rayN, NekoRay"),
+    ("-hysteria2.yaml", "Официальный клиент Hysteria2 (YAML, SOCKS5 127.0.0.1:1080)"),
+    ("-singbox.json", "sing-box (JSON, mixed 127.0.0.1:2080, весь трафик через Hysteria2)"),
+)
+
+
+def file_label(name):
+    for suffix, label in LABELS:
+        if name.endswith(suffix):
+            return label
+    return "Файл"
+
+
+def build_index(files, token, lifetime, server_label):
+    e = html.escape
+    names = sorted(files)
+    clients = sorted({n.split("-", 1)[0] for n in names if n.startswith("client") and "-" in n})
+    client_files = set()
+    out = []
+    out.append(
+        "<!doctype html>\n<html lang=\"ru\"><head><meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        "<title>Hysteria2 — конфигурации</title>\n"
+        "<style>\n"
+        ":root{color-scheme:dark}\n"
+        "*{box-sizing:border-box}\n"
+        "body{margin:0;font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif;"
+        "background:#0b1020;color:#e8ecf5;line-height:1.5}\n"
+        "main{max-width:920px;margin:0 auto;padding:32px 18px 48px}\n"
+        "h1{font-size:1.8rem;margin:0 0 6px}\n"
+        ".sub{color:#96a3bd;margin:0 0 20px}\n"
+        ".timer{background:#1a2440;border:1px solid #2c3d68;border-radius:12px;"
+        "padding:12px 16px;margin:0 0 20px;color:#cfe0ff}\n"
+        ".timer b{color:#fff}\n"
+        ".all{display:block;text-align:center;background:#3b82f6;color:#fff;text-decoration:none;"
+        "font-weight:700;padding:14px 18px;border-radius:12px;margin:0 0 24px}\n"
+        ".all:hover{background:#2563eb}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}\n"
+        ".card{background:#121a30;border:1px solid #253354;border-radius:14px;padding:16px}\n"
+        ".card h2{font-size:1.1rem;margin:0 0 10px}\n"
+        ".card ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}\n"
+        ".card a{display:block;padding:10px 12px;border-radius:10px;background:#1b2745;"
+        "color:#dbe7ff;text-decoration:none;border:1px solid #2b3c63;word-break:break-word}\n"
+        ".card a:hover{background:#24345a}\n"
+        ".card small{display:block;color:#93a4c3;margin-top:3px;font-size:.78rem}\n"
+        ".note{color:#8b9ab8;font-size:.9rem;margin-top:24px}\n"
+        "code{background:#1a2440;padding:1px 5px;border-radius:5px}\n"
+        "</style></head><body><main>\n"
+    )
+    out.append("<h1>Hysteria2 — конфигурации</h1>\n")
+    out.append(f"<p class=\"sub\">Сервер: <code>{e(server_label)}</code> · доступ только по вашим конфигам</p>\n")
+    out.append(
+        f"<div class=\"timer\">Ссылка и веб-сервер закроются через <b id=\"left\">{lifetime}</b> с. "
+        "После этого временный порт будет закрыт, файлы и логи удалены.</div>\n"
+    )
+    out.append(f"<a class=\"all\" href=\"/{token}/all.zip\">Скачать всё одним архивом (ZIP)</a>\n")
+    out.append("<div class=\"grid\">\n")
+    for client in clients:
+        out.append(f"<section class=\"card\"><h2>{e(client)}</h2><ul>\n")
+        for name in names:
+            if name.startswith(client + "-"):
+                client_files.add(name)
+                out.append(
+                    f"<li><a href=\"/{token}/{quote(name)}\">{e(name)}"
+                    f"<small>{e(file_label(name))}</small></a></li>\n"
+                )
+        out.append("</ul></section>\n")
+    other = [n for n in names if n not in client_files and n != "all.zip"]
+    if other:
+        out.append("<section class=\"card\"><h2>Дополнительно</h2><ul>\n")
+        for name in other:
+            out.append(
+                f"<li><a href=\"/{token}/{quote(name)}\">{e(name)}"
+                f"<small>Инструкция</small></a></li>\n"
+            )
+        out.append("</ul></section>\n")
+    out.append("</div>\n")
+    out.append(
+        "<p class=\"note\">Ссылка действует 2 минуты. После остановки веб-сервера скачать файлы будет нельзя. "
+        "Не передавай конфиги посторонним: у каждого клиента свой пароль.</p>\n"
+    )
+    deadline_ms = int(time.time() * 1000) + lifetime * 1000
+    script = (
+        "<script>\n(function () {\n  var end = __DEADLINE_MS__;\n"
+        "  var el = document.getElementById(\"left\");\n"
+        "  function tick() {\n"
+        "    var s = Math.max(0, Math.ceil((end - Date.now()) / 1000));\n"
+        "    if (el) el.textContent = String(s);\n  }\n"
+        "  tick(); setInterval(tick, 500);\n})();\n</script>\n"
+    )
+    out.append(script.replace("__DEADLINE_MS__", str(deadline_ms)))
+    out.append("</main></body></html>\n")
+    return "".join(out)
+
+
+if len(sys.argv) != 9:
+    raise SystemExit("usage: server.py ROOT TOKEN PORT_FILE LIFETIME SERVER_LABEL PREFERRED_PORT DROP_UID DROP_GID")
+ROOT = Path(sys.argv[1]).resolve()
+TOKEN = sys.argv[2]
+PORT_FILE = Path(sys.argv[3])
+LIFETIME = int(sys.argv[4])
+SERVER_LABEL = sys.argv[5]
+PREFERRED_PORT = int(sys.argv[6])
+DROP_UID = int(sys.argv[7]) if sys.argv[7] else None
+DROP_GID = int(sys.argv[8]) if sys.argv[8] else None
+TOKEN_BYTES = TOKEN.encode("ascii")
+FILES = {p.name: p for p in ROOT.iterdir() if p.is_file() and not p.name.startswith(".")}
+INDEX_HTML = build_index(FILES, TOKEN, LIFETIME, SERVER_LABEL).encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ConfigBox/1.0"
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code, body=b"", content_type="text/plain; charset=utf-8", extra=None, send_body=True):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Connection", "close")
+        if extra:
+            for key, value in extra.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if send_body and body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def do_GET(self):
+        self._handle(True)
+
+    def do_HEAD(self):
+        self._handle(False)
+
+    def _handle(self, send_body):
+        path = urlsplit(self.path).path
+        parts = path.split("/", 2)
+        token_ok = False
+        if len(parts) >= 2:
+            try:
+                token_ok = secrets.compare_digest(parts[1].encode("utf-8", "surrogateescape"), TOKEN_BYTES)
+            except Exception:
+                token_ok = False
+        if not token_ok:
+            self._send(404, b"404 Not Found\n", send_body=send_body)
+            return
+        rest = parts[2] if len(parts) > 2 else ""
+        if rest == "":
+            self._send(200, INDEX_HTML, "text/html; charset=utf-8", send_body=send_body)
+            return
+        name = unquote(rest)
+        file_path = FILES.get(name)
+        if file_path is None or "/" in name or "\\" in name or name.startswith("."):
+            self._send(404, b"404 Not Found\n", send_body=send_body)
+            return
+        try:
+            data = file_path.read_bytes()
+        except OSError:
+            self._send(404, b"404 Not Found\n", send_body=send_body)
+            return
+        ctype = "application/zip" if name.endswith(".zip") else "application/octet-stream"
+        self._send(
+            200,
+            data,
+            ctype,
+            extra={"Content-Disposition": f'attachment; filename="{name}"'},
+            send_body=send_body,
+        )
+
+
+class WebServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    try:
+        httpd = WebServer(("0.0.0.0", PREFERRED_PORT), Handler)
+    except OSError:
+        if PREFERRED_PORT == 0:
+            raise
+        httpd = WebServer(("0.0.0.0", 0), Handler)
+    port = httpd.server_address[1]
+    if DROP_UID is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            os.setgroups([])
+            if DROP_GID is not None:
+                os.setgid(DROP_GID)
+            os.setuid(DROP_UID)
+        except Exception:
+            httpd.server_close()
+            raise
+    PORT_FILE.write_text(str(port), encoding="utf-8")
+    timer = threading.Timer(LIFETIME, httpd.shutdown)
+    timer.daemon = True
+    timer.start()
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 600 "${WEB_DIR}/server.py"
+    find "$WEB_ROOT" -maxdepth 1 -type f -exec chmod 600 {} +
+
+    if id nobody >/dev/null 2>&1; then
+        chown -R nobody "$WEB_DIR"
+    fi
+    chmod 700 "$WEB_DIR" "$WEB_ROOT"
+    ok "Файлы конфигураций готовы: ${#CLIENT_NAMES[@]} клиента, 3 формата + ZIP"
+}
+
+start_web_server() {
+    info "Запуск временного веб-сервера..."
+    local port_file="${WEB_DIR}/port"
+    local server_py="${WEB_DIR}/server.py"
+    local log="${WEB_DIR}/web.log"
+    rm -f -- "$port_file"
+
+    local drop_uid="" drop_gid=""
+    if id nobody >/dev/null 2>&1; then
+        drop_uid=$(id -u nobody)
+        drop_gid=$(id -g nobody)
+    fi
+
+    env PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python3 \
+        "$server_py" "$WEB_ROOT" "$WEB_TOKEN" "$port_file" "$WEB_TTL" "${SERVER_IP}:${HY2_PORT}" \
+        "80" "$drop_uid" "$drop_gid" >"$log" 2>&1 &
+    WEB_PID=$!
+
+    local i
+    for i in {1..60}; do
+        [[ -s "$port_file" ]] && break
+        if ! kill -0 "$WEB_PID" 2>/dev/null; then
+            tail -n 30 "$log" >&2 2>/dev/null || true
+            error "Временный веб-сервер не запустился"
+        fi
+        sleep 0.1
+    done
+    if [[ ! -s "$port_file" ]]; then
+        tail -n 30 "$log" >&2 2>/dev/null || true
+        error "Веб-сервер не сообщил порт"
+    fi
+    WEB_PORT=$(tr -d '[:space:]' < "$port_file")
+    [[ "$WEB_PORT" =~ ^[0-9]+$ ]] || error "Получен некорректный порт веб-сервера"
+
+    ufw allow "${WEB_PORT}/tcp" >/dev/null 2>&1 || error "UFW: не удалось временно открыть ${WEB_PORT}/tcp"
+    UFW_WEB_RULE=1
+    local status
+    status=$(ufw status 2>/dev/null || true)
+    grep -qE "^${WEB_PORT}/tcp[[:space:]]+ALLOW" <<< "$status" \
+        || error "UFW: временное правило ${WEB_PORT}/tcp не найдено"
+
+    local base="http://127.0.0.1:${WEB_PORT}/${WEB_TOKEN}"
+    curl --noproxy '*' -fsS --max-time 10 -o /dev/null "$base/" \
+        || error "Веб-сервер не отвечает на главной странице"
+
+    local f bname
+    for f in "$WEB_ROOT"/*; do
+        [[ -f "$f" ]] || continue
+        bname=$(basename "$f")
+        curl --noproxy '*' -fsS --max-time 10 -o /dev/null "$base/$bname" \
+            || error "Файл не скачивается через веб-сервер: $bname"
+    done
+
+    local code
+    code=$(curl --noproxy '*' -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+        "http://127.0.0.1:${WEB_PORT}/wrong-token/" 2>/dev/null || true)
+    [[ "$code" == "404" ]] || error "Проверка доступа не пройдена (код ${code:-нет ответа})"
+
+    local web_base="http://${SERVER_IP}:${WEB_PORT}"
+    if [[ "$WEB_PORT" == "80" ]]; then
+        web_base="http://${SERVER_IP}"
+    fi
+
+    ok "Веб-сервер работает, все файлы проверены"
+    echo
+    printf '%s\n' "${GREEN}================================================================${NC}"
+    printf '%s\n' "${GREEN}  HYSTERIA2 УСТАНОВЛЕН. СКАЧАЙ КОНФИГИ В ТЕЧЕНИЕ 2 МИНУТ${NC}"
+    printf '%s\n' "${GREEN}================================================================${NC}"
+    printf '  IPv4 сервера:  %s\n' "${SERVER_IP}"
+    printf '  Hysteria2:     %s:%s/udp (obfs: salamander)\n' "${SERVER_IP}" "${HY2_PORT}"
+    printf '  Клиенты:       %s\n' "${CLIENT_NAMES[*]}"
+    echo
+    printf '%s\n' "${YELLOW}  Ссылка для скачивания (открой в браузере):${NC}"
+    printf '\n    %s/%s/\n\n' "${web_base}" "${WEB_TOKEN}"
+    printf '%s\n' "${CYAN}  Сразу ZIP-архивом:${NC}"
+    printf '    %s/%s/all.zip\n\n' "${web_base}" "${WEB_TOKEN}"
+    printf '%s\n' "  Ссылка действует 2 минуты. Не закрывай это окно до завершения установки."
+    echo
+    info "Ожидание 2 минуты..."
+}
+
+final_verify() {
+    info "Финальная проверка..."
+    systemctl is-active --quiet "$HY_UNIT" || error "Hysteria2 не активен после закрытия веб-сервера"
+    hy2_listening || error "Hysteria2 не слушает ${HY2_PORT}/udp"
+
+    local status
+    status=$(ufw status 2>/dev/null || true)
+
+    if [[ -n "${WEB_PORT:-}" ]] && tcp_busy "$WEB_PORT"; then
+        error "Временный веб-порт ${WEB_PORT}/tcp всё ещё слушается"
+    fi
+    if [[ -n "${WEB_PORT:-}" ]] && grep -qE "^${WEB_PORT}/tcp[[:space:]]" <<< "$status"; then
+        error "Временное правило UFW ${WEB_PORT}/tcp не удалено"
+    fi
+
+    grep -q '^Status: active' <<< "$status" || error "UFW не активен"
+    grep -qE "^${HY2_PORT}/udp[[:space:]]+ALLOW" <<< "$status" \
+        || error "Правило ${HY2_PORT}/udp отсутствует в UFW"
+
+    local extra_rules
+    extra_rules=$(awk -v p="${HY2_PORT}/udp" '/ALLOW/ && index($0,p)!=1 {print}' <<< "$status")
+    [[ -z "$extra_rules" ]] || error "В UFW остались лишние разрешающие правила: ${extra_rules}"
+
+    if tcp_busy 22; then
+        error "Порт 22 всё ещё слушается"
+    fi
+    ok "Проверки пройдены: снаружи доступен только Hysteria2 на ${HY2_PORT}/udp"
+}
+
+wipe_logs_and_history() {
+    info "Очистка логов, истории и временных следов..."
+    apt-get clean >/dev/null 2>&1 || true
+    install -d -m 755 /etc/systemd/journald.conf.d
+    cat > /etc/systemd/journald.conf.d/99-hy2-no-logs.conf <<'EOF'
+[Journal]
+Storage=none
+ForwardToSyslog=no
+EOF
+    chmod 644 /etc/systemd/journald.conf.d/99-hy2-no-logs.conf
+
+    systemctl disable --now rsyslog.service >/dev/null 2>&1 || true
+    systemctl restart systemd-journald.service >/dev/null 2>&1 || true
+
+    if [[ -d /var/log/journal ]]; then
+        find /var/log/journal -mindepth 1 -delete 2>/dev/null || true
+    fi
+    if [[ -d /run/log/journal ]]; then
+        find /run/log/journal -mindepth 1 -delete 2>/dev/null || true
+    fi
+
+    if command -v truncate >/dev/null 2>&1; then
+        find /var/log -xdev -type f -exec truncate -s 0 -- {} + 2>/dev/null || true
+    fi
+    find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.old' -o -name '*.[0-9]' \) \
+        -delete 2>/dev/null || true
+    rm -rf /var/crash/* 2>/dev/null || true
+
+    local h
+    for h in /root /home/*; do
+        [[ -d "$h" ]] || continue
+        rm -f -- "$h/.bash_history" "$h/.zsh_history" "$h/.python_history" "$h/.wget-hsts" \
+            "$h/.lesshst" "$h/.viminfo" 2>/dev/null || true
+        ln -s /dev/null "$h/.bash_history" 2>/dev/null || true
+    done
+
+    rm -rf /tmp/hy2-* /var/tmp/hy2-* 2>/dev/null || true
+    sync 2>/dev/null || true
+    ok "Логи и история очищены, постоянное логирование отключено"
+}
+
+self_delete() {
+    local target="${SELF_PATH:-$0}"
+    case "$target" in
+        ""|"-"|"bash"|"sh"|/dev/fd/*|/proc/*|/dev/stdin) return 0 ;;
+    esac
+    if [[ -f "$target" && ! -L "$target" ]]; then
+        local real
+        real=$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")
+        case "$real" in
+            /bin/*|/usr/bin/*|/sbin/*|/usr/sbin/*|/lib/*|/usr/lib/*|/etc/*|/usr/local/bin/*|/boot/*|/dev/*|/proc/*|/sys/*)
+                return 0 ;;
+        esac
+        shred -u -- "$target" 2>/dev/null || rm -f -- "$target" 2>/dev/null || true
+    fi
+}
+
+print_done() {
+    echo
+    printf '%s\n' "${GREEN}================================================================${NC}"
+    printf '%s\n' "${GREEN}  ГОТОВО. СЕРВЕР ЗАПЕЧАТАН${NC}"
+    printf '%s\n' "${GREEN}================================================================${NC}"
+    printf '  Наружу доступен только Hysteria2: %s:%s/udp (IPv4).\n' "${SERVER_IP}" "${HY2_PORT}"
+    printf '%s\n' "  SSH остановлен, отключён и замаскирован; UFW пропускает только 443/udp."
+    printf '%s\n' "  Сервер отвечает только клиентам с конфигами, которые ты скачал."
+    printf '%s\n' "  Временный веб-сервер, временные файлы, конфиги для скачивания, логи и скрипт удалены."
+    echo
+}
+
+main() {
+    [[ "${EUID:-$(id -u)}" -eq 0 ]] || error "Запускай от root"
+    [[ -d /run/systemd/system ]] || error "Нужен systemd (обычный VPS, не контейнер без systemd)"
+    command -v apt-get >/dev/null 2>&1 || error "Поддерживаются только Debian/Ubuntu (нужен apt-get)"
+
+    WORK_DIR=$(mktemp -d /run/hy2.XXXXXX 2>/dev/null || mktemp -d /tmp/hy2.XXXXXX) \
+        || error "Не удалось создать временный рабочий каталог"
+    chmod 700 "$WORK_DIR"
+
+    info "Старт установки Hysteria2..."
+    install_packages
+    detect_ipv4
+    configure_unattended
+    configure_sysctl
+    generate_secrets
+    prepare_port
+    install_hysteria
+    generate_certificate
+    write_server_config
+    start_hysteria
+    configure_firewall
+    seal_ssh
+    build_web_bundle
+    start_web_server
+
+    local web_rc=0
+    if wait "$WEB_PID"; then
+        web_rc=0
+    else
+        web_rc=$?
+    fi
+    WEB_PID=""
+    if [[ "$web_rc" -ne 0 ]]; then
+        if [[ -n "${WEB_DIR:-}" && -f "${WEB_DIR}/web.log" ]]; then
+            tail -n 30 "${WEB_DIR}/web.log" >&2 2>/dev/null || true
+        fi
+    fi
+    cleanup_web
+    [[ "$web_rc" -eq 0 ]] || error "Временный веб-сервер завершился с ошибкой (код ${web_rc})"
+
+    ok "2 минуты прошли: веб-сервер остановлен, временный порт закрыт, файлы конфигов удалены"
+    final_verify
+    wipe_logs_and_history
+    self_delete
+    print_done
+}
+
+main "$@"
